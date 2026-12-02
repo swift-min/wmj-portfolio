@@ -2410,6 +2410,9 @@ if (location.hash !== '#intro') {
 .wmj-guest-card strong,.wmj-guest-flight strong {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;font-weight:500;white-space:pre-line}
 .wmj-guest-flight {position:fixed;z-index:10002;pointer-events:none}
 .wmj-guest-status,.wmj-guest-local {font:11px/1.45 system-ui,sans-serif;margin:6px 0 0;color:#456779}
+ .wmj-guest-nav {display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+ .wmj-guest-nav button {border:1px solid #91abb9;border-radius:20px;background:#faf9ef;color:#2e5671;padding:4px 7px;font:11px/1.3 system-ui,sans-serif;cursor:pointer}
+ .wmj-guest-nav button[hidden] {display:none}
 .wmj-guest-reader {width:min(92vw,515px);max-height:91svh;overflow:auto;border:1px solid #a8a79b;border-radius:5px 13px 9px 6px;padding:0;margin:auto;color:#294b5f;background:#faf7ec;box-shadow:0 18px 62px #172e4556}
 .wmj-guest-reader::backdrop {background:#24465a66;backdrop-filter:blur(3px)}
 .wmj-guest-paper {padding:clamp(14px,4vw,30px);background:linear-gradient(149deg,#fffcf0,#f2ecde)}
@@ -4748,7 +4751,7 @@ postal.hidden=true;
 postal.setAttribute('data-scroll-pane','');
 postal.innerHTML=`<label class="wmj-guest-from"><span>署名</span><input maxlength="24" autocomplete="off" placeholder="可留空"></label>
   <textarea maxlength="240" required aria-label="留言内容" placeholder="在这张纸上留几句话…"></textarea>
-  <div class="wmj-guest-actions"><output>0 / 240</output><button type="submit">收进留言板</button></div>`;
+  <div class="wmj-guest-actions"><output>0 / 240</output><button type="submit">发布留言</button></div>`;
 sheet.insertBefore(postal,source);
 const author=postal.querySelector('input'),message=postal.querySelector('textarea'),length=postal.querySelector('output');
 const notesIndex=n.querySelector('.v26-note-index');
@@ -4767,25 +4770,90 @@ notesIndex.prepend(modeGroup);
 const shelf=document.createElement('section');
 shelf.className='wmj-guest-shelf';shelf.hidden=true;
 shelf.setAttribute('aria-label','留言板');
-shelf.innerHTML=`<div class="wmj-guest-cards"></div><p class="wmj-guest-status" role="status"></p><p class="wmj-guest-local">仅保存在此浏览器</p>`;
+ shelf.innerHTML=`<div class="wmj-guest-cards"></div>
+   <div class="wmj-guest-nav"><button type="button" data-back hidden>较新留言</button><button type="button" data-older hidden>更早留言</button><button type="button" data-retry hidden>重试读取</button><button type="button" data-local hidden>这台设备的旧留言</button></div>
+   <p class="wmj-guest-status" role="status"></p><p class="wmj-guest-status" role="status" data-list-status></p><p class="wmj-guest-local">留言将公开显示，署名可留空。</p>`;
 notesIndex.append(shelf);
 const cards=shelf.querySelector('.wmj-guest-cards'),guestStatus=shelf.querySelector('.wmj-guest-status');
+ const listStatus=shelf.querySelector('[data-list-status]'),retryButton=shelf.querySelector('[data-retry]');
+ const backButton=shelf.querySelector('[data-back]'),olderButton=shelf.querySelector('[data-older]');
+ const localButton=shelf.querySelector('[data-local]'),sendButton=postal.querySelector('button[type=submit]');
+ const publicGuestbookEndpoint='https://wmj-portfolio-guestbook.pages.dev/guestbook';
+ const guestbookEndpoint=['localhost','127.0.0.1'].includes(location.hostname)
+   ? new URL('/guestbook',location.href).href
+   : publicGuestbookEndpoint;
 const storageKey='wmj-portfolio-guestbook-v1';
-let letters=loadLetters();
+ let localLetters=loadLocalLetters();
+ let letters=[],olderCursor=null,currentCursor=null;
+ let listVersion=0;
+ const previousCursors=[];
+ let pendingDraft;
 let noteDialog=null;
 let flying=null;
 let clearingDraft=false;
 
-function loadLetters(){
+ function loadLocalLetters(){
   try {
     const entries=JSON.parse(localStorage.getItem(storageKey)||'[]');
-    return Array.isArray(entries)?entries.filter(x=>x&&typeof x.text==='string'&&typeof x.name==='string'&&Number.isFinite(x.time)):[];
+     return Array.isArray(entries)?entries.filter(x=>x&&typeof x.text==='string'&&typeof x.name==='string'&&
+       typeof x.time==='number'&&Number.isFinite(new Date(x.time).getTime())):[];
   }catch{return [];}
 }
 
-function saveLetters(){
-  try {localStorage.setItem(storageKey,JSON.stringify(letters));return true;}catch{return false;}
+ async function guestbookRequest(options={},cursor=null){
+   if(!guestbookEndpoint)throw new Error('guestbook_unconfigured');
+   const url=new URL(guestbookEndpoint);
+   if(cursor!==null)url.searchParams.set('before',cursor);
+   const controller=new AbortController();
+   const timeout=setTimeout(()=>controller.abort(),12000);
+   try{
+     const response=await fetch(url,{...options,signal:controller.signal});
+     if(!response.ok)throw new Error(String(response.status));
+     return await response.json();
+   }finally{clearTimeout(timeout);}
 }
+
+ function validLetter(entry){
+   return entry&&Number.isSafeInteger(entry.id)&&entry.id>0&&typeof entry.name==='string'&&
+     typeof entry.text==='string'&&typeof entry.time==='number'&&Number.isFinite(new Date(entry.time).getTime());
+ }
+
+ async function loadPublicLetters(cursor=null,onSuccess=()=>{}){
+   const version=++listVersion;
+   listStatus.textContent='正在读取留言…';
+   retryButton.hidden=true;
+   backButton.disabled=olderButton.disabled=true;
+   try{
+     const page=await guestbookRequest({},cursor);
+     if(!Array.isArray(page.letters)||!page.letters.every(validLetter)||
+         (page.next!==null&&(!Number.isSafeInteger(page.next)||page.next<1)))throw new Error('invalid_page');
+     if(version!==listVersion)return false;
+     currentCursor=cursor;
+     olderCursor=page.next;
+     letters=page.letters;
+     onSuccess();
+     renderLetters();
+     listStatus.textContent=letters.length?'':cursor===null?'还没有公开留言。':'没有更早的留言。';
+     return true;
+   }catch{
+     if(version!==listVersion)return false;
+     listStatus.textContent=guestbookEndpoint?'暂时无法读取留言。':'共享留言暂未开放。';
+     retryButton.hidden=!guestbookEndpoint;
+     retryButton.onclick=()=>loadPublicLetters(cursor,onSuccess);
+     return false;
+   }finally{
+     if(version===listVersion)backButton.disabled=olderButton.disabled=false;
+   }
+ }
+
+ olderButton.onclick=()=>{
+   const from=currentCursor;
+   if(olderCursor!==null)loadPublicLetters(olderCursor,()=>previousCursors.push(from));
+ };
+ backButton.onclick=()=>{
+   if(previousCursors.length)loadPublicLetters(previousCursors.at(-1),()=>previousCursors.pop());
+ };
+ localButton.onclick=()=>readLetter(0,localLetters.slice(),true);
 
 const deck=document.createElement('div');
 deck.className='wmj-guest-keyboard';deck.hidden=true;
@@ -4832,6 +4900,7 @@ function lightKey(value){
 }
 
 function pressKey(char){
+   if(message.readOnly)return;
   let a=message.selectionStart,b=message.selectionEnd;
   let insert=({Space:' ',Backspace:'',Enter:'\n'})[char]??char.toLowerCase();
   if(char==='Backspace'&&a===b&&a>0){
@@ -4873,7 +4942,10 @@ function renderLetters(){
     card.addEventListener('click',()=>readLetter(i));
     cards.append(card);
   });
-  counter.textContent=letters.length?`${letters.length} 张留言`:'留言板';
+   counter.textContent='留言板';
+   backButton.hidden=!previousCursors.length;
+   olderButton.hidden=olderCursor===null;
+   localButton.hidden=!localLetters.length;
 }
 
 function flyPaper(from,target){
@@ -4894,21 +4966,38 @@ function flyPaper(from,target){
   });
 }
 
-postal.addEventListener('submit',event=>{
+ postal.addEventListener('submit',async event=>{
   event.preventDefault();
+   if(sendButton.disabled)return;
   const text=message.value.trim();
   if(!text){message.setCustomValidity('请先写下留言。');message.reportValidity();return;}
+   if(!guestbookEndpoint){guestStatus.textContent='共享留言暂未开放。';return;}
+   const name=author.value.trim();
+   if(pendingDraft?.name!==name||pendingDraft?.text!==text){
+     pendingDraft={name,text,requestId:crypto.randomUUID()};
+   }
   const from=sheet.getBoundingClientRect();
-  letters.unshift({name:author.value.trim(),text,time:Date.now()});
-  const saved=saveLetters();
-  renderLetters();
-  clearingDraft=true;
-  message.value='';updateDraft();
-  clearingDraft=false;
-  guestStatus.textContent=saved?'已收到一张纸条。':'浏览器存储不可用，这张纸条会保留到关闭页面。';
-  arm();sound('feed');
-  flyPaper(from,cards.firstElementChild);
-  message.focus({preventScroll:true});
+   sendButton.disabled=author.readOnly=message.readOnly=true;
+   guestStatus.textContent='正在发布留言…';
+   try{
+     const result=await guestbookRequest({
+       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(pendingDraft)
+     });
+     if(!validLetter(result.letter))throw new Error('invalid_reply');
+     pendingDraft=undefined;
+     clearingDraft=true;
+     message.value='';updateDraft();
+     clearingDraft=false;
+     guestStatus.textContent='留言已公开发布。';
+     arm();sound('feed');
+     const refreshed=await loadPublicLetters(null,()=>{previousCursors.length=0;});
+     if(refreshed&&mode===2&&active)flyPaper(from,cards.firstElementChild);
+   }catch(error){
+     guestStatus.textContent=error.message==='429'?'留言暂时较多，请稍后重试。':'暂时无法确认发布，请重试。已保留你写的内容。';
+   }finally{
+     sendButton.disabled=author.readOnly=message.readOnly=false;
+     if(mode===2&&active)message.focus({preventScroll:true});
+   }
 });
 
 async function copyLetter(text){
@@ -4968,8 +5057,8 @@ function birdFromPaper(origin){
   requestAnimationFrame(frame);
 }
 
-function readLetter(index){
-  if(noteDialog||!letters.length)return;
+ function readLetter(index,entries=letters.slice(),isLocal=false){
+   if(noteDialog||!entries.length)return;
   const dialog=document.createElement('dialog');
   dialog.className='wmj-guest-reader';dialog.setAttribute('aria-labelledby','wmj-paper-title');dialog.setAttribute('data-scroll-pane','');
   dialog.innerHTML=`<div class="wmj-guest-paper"><header><h3 id="wmj-paper-title">一张留言</h3><button type="button" class="wmj-guest-close">关闭 ×</button></header><p class="wmj-letter-meta"></p><div class="wmj-letter-text" tabindex="0"></div><footer><button type="button" class="wmj-guest-prev">← 上一张</button><output></output><button type="button" class="wmj-guest-next">下一张 →</button></footer><div class="wmj-reader-actions"><button type="button" class="wmj-delete-letter">删除留言</button><button type="button" class="wmj-copy-letter">复制留言</button><a class="wmj-mail-letter">通过邮件发送</a></div><p role="status"></p></div>`;
@@ -4977,29 +5066,33 @@ function readLetter(index){
   const previous=dialog.querySelector('.wmj-guest-prev'),next=dialog.querySelector('.wmj-guest-next');
   const status=dialog.querySelector('[role=status]');
   const close=dialog.querySelector('.wmj-guest-close');
+   const deleteButton=dialog.querySelector('.wmj-delete-letter');
+   deleteButton.hidden=!isLocal;
   function render(i){
     index=i;
-    const entry=letters[i];
+     const entry=entries[i];
     dialog.querySelector('.wmj-letter-meta').textContent=signed(entry)+' · '+dateFor(entry.time);
     dialog.querySelector('.wmj-letter-text').textContent=entry.text;
-    dialog.querySelector('output').value=`${i+1} / ${letters.length}`;
-    previous.disabled=i===0;next.disabled=i===letters.length-1;status.textContent='';
+     dialog.querySelector('output').value=`${i+1} / ${entries.length}`;
+     previous.disabled=i===0;next.disabled=i===entries.length-1;status.textContent='';
     const recipient=document.querySelector('.v26-email')?.getAttribute('href')||'mailto:';
     dialog.querySelector('.wmj-mail-letter').href=recipient+'?subject='+encodeURIComponent('作品集留言')+'&body='+encodeURIComponent(entry.text+'\n\n'+signed(entry));
   }
   previous.onclick=()=>render(index-1);next.onclick=()=>render(index+1);close.onclick=()=>dialog.close();
-  dialog.querySelector('.wmj-delete-letter').onclick=()=>{
+   if(isLocal)deleteButton.onclick=()=>{
     const origin=dialog.querySelector('.wmj-guest-paper').getBoundingClientRect();
+     const remaining=localLetters.filter(entry=>entry!==entries[index]);
+     try{localStorage.setItem(storageKey,JSON.stringify(remaining));}
+     catch{status.textContent='暂时无法删除这台设备上的旧留言。';return;}
+     localLetters=remaining;
     flying?.remove();flying=null;
-    letters.splice(index,1);
-    const saved=saveLetters();
     renderLetters();
     dialog.close();
     birdFromPaper(origin);
-    guestStatus.textContent=saved?'已删除留言。':'已从当前页面删除，浏览器存储未更新。';
-    (cards.children[Math.min(index,cards.children.length-1)]||modeButtons[2]).focus({preventScroll:true});
+     guestStatus.textContent='已删除这台设备上的旧留言。';
+     (localButton.hidden?modeButtons[2]:localButton).focus({preventScroll:true});
   };
-  dialog.querySelector('.wmj-copy-letter').onclick=async()=>{status.textContent=await copyLetter(letters[index].text)?'已复制。':'复制失败。';};
+   dialog.querySelector('.wmj-copy-letter').onclick=async()=>{status.textContent=await copyLetter(entries[index].text)?'已复制。':'复制失败。';};
   dialog.addEventListener('click',e=>{if(e.target===dialog)dialog.close();});
   dialog.addEventListener('close',()=>{noteDialog=null;dialog.remove();},{once:true});
   render(index);dialog.showModal();close.focus();
@@ -5026,8 +5119,10 @@ function selectMode(i,focus=false){
   title.textContent='留一张纸条';paperNo.textContent='GUESTBOOK';
   source.textContent='';
   link.hidden=true;
-  guestStatus.textContent='';
+   if(!sendButton.disabled)guestStatus.textContent='';
+   localLetters=loadLocalLetters();
   renderLetters();
+   loadPublicLetters(null,()=>{previousCursors.length=0;});
   if(focus)message.focus({preventScroll:true});
 }
 
